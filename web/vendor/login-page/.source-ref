@@ -1,10 +1,11 @@
-commit: 0fb13a37804554151195d9f53122bb4c125a6ce2
-tree: e02de44d9b6155ebd87ba73f72dcf4428d58e4f7
-manifest-sha256: badfa73803389c9979508bc655a000a8954f9427397aff2e886ba5f01ca0da97
+commit: 385ec1ca063228359ef8c67d393ab47e557252ae
+tree: cf70a17b8304a81e8c09aaf3c4c276981a9e49f5
+manifest-sha256: 9b6fb859d61de1f7aa8d05226bec9eccaefdae60b3fa93a043c7c9fda63aa9d8
 manifest:
 README.md
 package.json
 src/LoginPage.tsx
+src/altchaClient.ts
 src/apiError.ts
 src/builtInAuth.ts
 src/css-modules.d.ts
@@ -15,6 +16,7 @@ src/internal/TextField.tsx
 src/internal/ui.module.css
 src/login.module.css
 src/types.ts
+test/altchaClient.test.ts
 test/builtInAuth.test.ts
 test/cssParse.test.ts
 test/harness.ts

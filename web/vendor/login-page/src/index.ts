@@ -12,3 +12,10 @@ export type {
 } from "./types.ts";
 export { ApiFailure } from "./apiError.ts";
 export { createBuiltInAuth } from "./builtInAuth.ts";
+export {
+  createAltchaPrefetcher,
+  solveAltchaChallenge,
+  type AltchaChallengeResponse,
+  type AltchaPrefetcher,
+  type AltchaSolvedProof,
+} from "./altchaClient.ts";

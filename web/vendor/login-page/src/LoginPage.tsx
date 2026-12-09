@@ -28,7 +28,18 @@ const MESSAGES: Record<string, string> = {
   internal: "服务端出错了，这次操作没有生效。稍后重试；如果一直失败，把发生时间告诉管理员。",
   unauthorized: "登录状态已失效，请重新登录。",
   invalid_credentials: "用户名或密码不正确。",
+  invalid_password: "密码长度需为 8–128 位。",
+  weak_password: "密码过于简单，请组合字母与数字再试。",
+  invalid_email: "请输入正确的邮箱地址。",
+  blocked_email_domain: "暂不支持一次性临时邮箱，请使用常用邮箱。",
+  email_code_too_many_attempts: "验证码输错次数过多，请重新获取。",
   rate_limited: "操作太频繁了，请稍后再试。",
+  challenge_required: "安全核验未就绪，请重试一次。",
+  challenge_expired: "安全核验已超时，请重试一次。",
+  challenge_replayed: "本次安全核验已使用，请重试一次。",
+  challenge_invalid: "安全核验未通过，请刷新页面后重试。",
+  challenge_upgrade_required: "当前网络请求较频繁，正在重新安全核验，请重试。",
+  identity_busy: "当前登录人数较多，请稍后重试。",
   business_session_unavailable: LOGIN_SESSION_UNAVAILABLE_TEXT,
   forbidden: "这个操作需要项目的「可管理」权限。",
   cloud_only: "这项功能即将上线，当前暂未开放——不是故障。",
@@ -133,9 +144,17 @@ function genericErrorMessage(err: unknown, messages: LoginPageProps["messages"])
   return messages?.generic ? messages.generic(err) : loginErrorMessage(err);
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function isOnSitePath(path: string): boolean {
   if (!path.startsWith("/") || path.startsWith("//")) return false;
-  if (path.includes("\\") || /[\u0000-\u001f\u007f]/.test(path)) return false;
+  if (path.includes("\\") || hasControlChar(path)) return false;
   return true;
 }
 
@@ -157,6 +176,7 @@ export function LoginPage({
   modes,
   messages,
   links,
+  inlinePasswordReset = false,
   sso,
   onAuthenticated,
   navigate,
@@ -168,6 +188,11 @@ export function LoginPage({
 }: LoginPageProps) {
   // 覆写口：Partial<AuthAdapter> 叠在内建 platform-identity 客户端之上。
   const client = useMemo(() => ({ ...createBuiltInAuth(), ...auth }) as AuthAdapter, [auth]);
+
+  // 静默后台预计算无感安全核验（Headless ALTCHA），用户输入邮箱期间即完成，提交时 0ms 等待。
+  useEffect(() => {
+    client.prefetchChallenge?.();
+  }, [client]);
 
   // 站内链接（忘记密码/立即注册）与登录落点分道：navigate 可能被宿主挂「会话已认证」
   // 闸门（登录成功落点防护），登录页用户永远未认证，链接复用它就是死链——
@@ -183,6 +208,13 @@ export function LoginPage({
 
   const [tab, setTab] = useState<"otp" | "password">(otpOnly ? "password" : "otp");
   const [otpStep, setOtpStep] = useState<"request" | "verify">("request");
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetEmail, setResetEmail] = useState("");
+  const [resetCode, setResetCode] = useState("");
+  const [resetNewPassword, setResetNewPassword] = useState("");
+  const [resetConfirmPassword, setResetConfirmPassword] = useState("");
+  const [resetSentAt, setResetSentAt] = useState<number | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [email, setEmail] = useState("");
@@ -192,14 +224,15 @@ export function LoginPage({
   const [sentAt, setSentAt] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const verifying = useRef(false);
+  const authSeq = useRef(0);
 
   useEffect(() => {
-    if (otpStep !== "verify" || sentAt == null) return;
+    if ((otpStep !== "verify" || sentAt == null) && (!resetOpen || resetSentAt == null)) return;
     // node 测试 harness 无 window/定时器；浏览器侧 250ms tick 驱动重发倒计时
     if (typeof window === "undefined") return;
     const id = window.setInterval(() => setNow(Date.now()), 250);
     return () => window.clearInterval(id);
-  }, [otpStep, sentAt]);
+  }, [otpStep, sentAt, resetOpen, resetSentAt]);
 
   // reduced-motion 下右栏媒体退为静帧海报（对照门户 hero 的处理）
   const [reducedMotion, setReducedMotion] = useState(false);
@@ -210,6 +243,7 @@ export function LoginPage({
   }, []);
 
   const remain = sentAt == null ? 0 : Math.max(0, 60 - Math.ceil((now - sentAt) / 1000));
+  const resetRemain = resetSentAt == null ? 0 : Math.max(0, 60 - Math.ceil((now - resetSentAt) / 1000));
 
   /** 登录后的落点。override 优先（仍须站内）；否则交 nextResolver 读 `?next=`。 */
   function nextPath(): string {
@@ -218,14 +252,127 @@ export function LoginPage({
     return (nextResolver ?? defaultNextResolver)(search);
   }
 
+  function clearResetSecrets() {
+    setResetCode("");
+    setResetNewPassword("");
+    setResetConfirmPassword("");
+  }
+
   function switchTab(next: string) {
+    if (busy) return;
     if (next !== "otp" && next !== "password") return;
+    authSeq.current += 1;
     setError(null);
+    setNotice(null);
+    if (resetOpen) {
+      clearResetSecrets();
+      setResetOpen(false);
+    }
+    if (next === "password" && !username.trim() && email.trim()) {
+      setUsername(email.trim());
+    } else if (next === "otp" && !email.trim() && username.trim().includes("@")) {
+      setEmail(username.trim());
+    }
     setTab(next);
   }
 
-  async function sendCode(addr: string) {
+  function openInlineReset() {
+    if (busy) return;
+    authSeq.current += 1;
+    setError(null);
+    setNotice(null);
+    const seed = (username.trim().includes("@") ? username.trim() : email.trim()) || "";
+    if (seed) setResetEmail(seed);
+    setResetOpen(true);
+  }
+
+  function closeInlineReset() {
+    if (busy) return;
+    authSeq.current += 1;
+    setError(null);
+    setNotice(null);
+    clearResetSecrets();
+    setResetOpen(false);
+  }
+
+  async function onSendResetCode() {
+    if (busy || resetRemain > 0) return;
+    const addr = resetEmail.trim();
+    if (!addr || !addr.includes("@")) {
+      setError("请填写用来接收重置验证码的邮箱。");
+      return;
+    }
+    if (!client.startPasswordResetCode) {
+      setError("当前环境未开启原位重置密码。");
+      return;
+    }
+    const seq = ++authSeq.current;
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      await client.startPasswordResetCode(addr);
+      if (seq !== authSeq.current) return;
+      setResetSentAt(Date.now());
+      setNow(Date.now());
+      setNotice(`重置验证码已发送至 ${addr}，10 分钟内有效。`);
+    } catch (err) {
+      if (seq !== authSeq.current) return;
+      setError(genericErrorMessage(err, messages));
+    } finally {
+      if (seq === authSeq.current) setBusy(false);
+    }
+  }
+
+  async function onConfirmReset(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (busy) return;
+    const addr = resetEmail.trim();
+    const digits = resetCode.replace(/\D/g, "");
+    if (!addr || !addr.includes("@")) {
+      setError("请填写正确的邮箱地址。");
+      return;
+    }
+    if (digits.length !== 6) {
+      setError("请输入邮件中的 6 位重置验证码。");
+      return;
+    }
+    if (resetNewPassword.length < 8 || resetNewPassword.length > 128) {
+      setError("密码长度需为 8–128 位。");
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setError("两次输入的新密码不一致，请重新核对。");
+      return;
+    }
+    if (!client.confirmPasswordReset) {
+      setError("当前环境未开启原位重置密码。");
+      return;
+    }
+    const seq = ++authSeq.current;
+    setError(null);
+    setBusy(true);
+    try {
+      await client.confirmPasswordReset(addr, digits, resetNewPassword);
+      if (seq !== authSeq.current) return;
+      setUsername(addr);
+      setEmail(addr);
+      setPassword("");
+      clearResetSecrets();
+      setResetOpen(false);
+      setTab("password");
+      setNotice("密码已重置，请使用新密码登录。");
+    } catch (err) {
+      if (seq !== authSeq.current) return;
+      setError(otpErrorMessage(err, messages));
+    } finally {
+      if (seq === authSeq.current) setBusy(false);
+    }
+  }
+
+  async function sendCode(addr: string, seq: number) {
     await client.startEmailCode(addr);
+    if (seq !== authSeq.current) return;
     setSentAt(Date.now());
     setNow(Date.now());
     setCode("");
@@ -240,14 +387,16 @@ export function LoginPage({
       setError("请填写用来收信的邮箱。");
       return;
     }
+    const seq = ++authSeq.current;
     setError(null);
     setBusy(true);
     try {
-      await sendCode(addr);
+      await sendCode(addr, seq);
     } catch (err) {
+      if (seq !== authSeq.current) return;
       setError(genericErrorMessage(err, messages));
     } finally {
-      setBusy(false);
+      if (seq === authSeq.current) setBusy(false);
     }
   }
 
@@ -255,14 +404,16 @@ export function LoginPage({
     if (busy || remain > 0) return;
     const addr = email.trim();
     if (!addr) return;
+    const seq = ++authSeq.current;
     setError(null);
     setBusy(true);
     try {
-      await sendCode(addr);
+      await sendCode(addr, seq);
     } catch (err) {
+      if (seq !== authSeq.current) return;
       setError(genericErrorMessage(err, messages));
     } finally {
-      setBusy(false);
+      if (seq === authSeq.current) setBusy(false);
     }
   }
 
@@ -273,16 +424,22 @@ export function LoginPage({
       setError("请输入 6 位验证码。");
       return;
     }
+    const seq = ++authSeq.current;
     verifying.current = true;
     setError(null);
     setBusy(true);
     try {
       const result = await client.verifyEmailCode(email.trim(), digits);
+      if (seq !== authSeq.current) {
+        verifying.current = false;
+        return;
+      }
       // 会话语义（落 cookie/刷新）归接入仓；组件边界止于「拿到会话数据」
       onAuthenticated(result);
       navigate(nextPath());
     } catch (err) {
       verifying.current = false;
+      if (seq !== authSeq.current) return;
       setError(otpErrorMessage(err, messages));
       setBusy(false);
     }
@@ -302,15 +459,18 @@ export function LoginPage({
       setError(`请填写${idLabel}和密码。`);
       return;
     }
+    const seq = ++authSeq.current;
     setError(null);
     setBusy(true);
     try {
       // 变换只作用于内建 auth 路径：覆写方自带标识语义，不干预（types.ts 契约）。
       const identifier = !auth && identifierTransform ? identifierTransform(name) : name;
       const result = await client.signIn(identifier, password);
+      if (seq !== authSeq.current) return;
       onAuthenticated(result);
       navigate(nextPath());
     } catch (err) {
+      if (seq !== authSeq.current) return;
       setError(genericErrorMessage(err, messages));
       setBusy(false);
     }
@@ -341,21 +501,23 @@ export function LoginPage({
   const defaultOtpSent = links?.register
     ? "验证码已发送，10 分钟内有效；未注册邮箱验证通过后将自动创建账号。"
     : "如果这个邮箱已开通，验证码已发送，10 分钟内有效。";
-  const subText = onVerifyScreen
-    ? (messages?.otpSent ?? defaultOtpSent)
-    : (brand.tagline ?? defaultTagline);
+  const subText = resetOpen
+    ? "通过邮箱验证码设置新密码，全生态 modelxing.com 产品同步生效。"
+    : onVerifyScreen
+      ? (messages?.otpSent ?? defaultOtpSent)
+      : (brand.tagline ?? defaultTagline);
 
   const head = (
     <div className={styles.head}>
       {brand.mark ? <img className={styles.mark} src={brand.mark.src} alt={brand.mark.alt} /> : null}
-      <h1 className={styles.brand}>{onVerifyScreen ? "输入验证码" : brand.name}</h1>
+      <h1 className={styles.brand}>{resetOpen ? "重置密码" : onVerifyScreen ? "输入验证码" : brand.name}</h1>
       {subText ? <p className={styles.sub}>{subText}</p> : null}
     </div>
   );
 
   const body = (
     <>
-      {showTabs && !onVerifyScreen ? (
+      {showTabs && !onVerifyScreen && !resetOpen ? (
         <Segmented
           items={[
             { key: "otp", label: "邮箱" },
@@ -364,8 +526,15 @@ export function LoginPage({
           value={tab}
           onChange={switchTab}
           ariaLabel="登录方式"
+          disabled={busy}
           className={styles.modeTabs}
         />
+      ) : null}
+
+      {notice ? (
+        <p className={styles.notice} role="status">
+          {notice}
+        </p>
       ) : null}
 
       {error ? (
@@ -374,7 +543,74 @@ export function LoginPage({
         </p>
       ) : null}
 
-      {tab === "otp" && otpStep === "request" ? (
+      {resetOpen ? (
+        <>
+          <form onSubmit={onConfirmReset} noValidate>
+            <TextField
+              label="账号邮箱"
+              type="email"
+              value={resetEmail}
+              onChange={setResetEmail}
+              autoComplete="email"
+              autoFocus
+              disabled={busy}
+            />
+            <div className={styles.echo}>
+              <span className={styles.echoAddr}>
+                {resetRemain > 0 ? `${resetRemain} 秒后可重发验证码` : "发送 6 位重置验证码至邮箱"}
+              </span>
+              <button
+                type="button"
+                className={styles.linkBtn}
+                onClick={() => void onSendResetCode()}
+                disabled={busy || resetRemain > 0}
+              >
+                {resetSentAt ? "重发验证码" : "发送验证码"}
+              </button>
+            </div>
+            <TextField
+              label="验证码"
+              value={resetCode}
+              onChange={(value) => setResetCode(value.replace(/\D/g, "").slice(0, 6))}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={12}
+              disabled={busy}
+            />
+            <TextField
+              label="新密码（8–128 位）"
+              type="password"
+              value={resetNewPassword}
+              onChange={setResetNewPassword}
+              autoComplete="new-password"
+              disabled={busy}
+            />
+            <TextField
+              label="确认新密码"
+              type="password"
+              value={resetConfirmPassword}
+              onChange={setResetConfirmPassword}
+              autoComplete="new-password"
+              disabled={busy}
+            />
+            <Button type="submit" variant="primary" block loading={busy}>
+              确认重置密码
+            </Button>
+          </form>
+          <p className={styles.foot}>
+            <button
+              type="button"
+              className={styles.linkBtn}
+              onClick={closeInlineReset}
+              disabled={busy}
+            >
+              返回密码登录
+            </button>
+          </p>
+        </>
+      ) : null}
+
+      {!resetOpen && tab === "otp" && otpStep === "request" ? (
         <form onSubmit={onRequest} noValidate>
           <TextField
             label="邮箱"
@@ -392,7 +628,7 @@ export function LoginPage({
         </form>
       ) : null}
 
-      {onVerifyScreen ? (
+      {!resetOpen && onVerifyScreen ? (
         <form onSubmit={onVerify} noValidate>
           <div className={styles.echo}>
             <span className={styles.echoAddr}>{email}</span>
@@ -420,7 +656,7 @@ export function LoginPage({
             inputMode="numeric"
             autoComplete="one-time-code"
             autoFocus
-            maxLength={6}
+            maxLength={12}
             disabled={busy}
           />
           <Button type="submit" variant="primary" block loading={busy}>
@@ -444,7 +680,7 @@ export function LoginPage({
         </form>
       ) : null}
 
-      {tab === "password" ? (
+      {!resetOpen && tab === "password" ? (
         <>
           <form onSubmit={onPassword} noValidate>
             <TextField
@@ -469,14 +705,29 @@ export function LoginPage({
           </form>
           <p className={styles.foot}>
             {showTabs ? (
-              <button type="button" className={styles.linkBtn} onClick={() => switchTab("otp")}>
-                邮箱验证码登录
-              </button>
-            ) : null}
-            {links?.forgotPassword ? (
               <button
                 type="button"
                 className={styles.linkBtn}
+                disabled={busy}
+                onClick={() => switchTab("otp")}
+              >
+                邮箱验证码登录
+              </button>
+            ) : null}
+            {inlinePasswordReset ? (
+              <button
+                type="button"
+                className={styles.linkBtn}
+                disabled={busy}
+                onClick={openInlineReset}
+              >
+                忘记密码？
+              </button>
+            ) : links?.forgotPassword ? (
+              <button
+                type="button"
+                className={styles.linkBtn}
+                disabled={busy}
                 onClick={() => go(links.forgotPassword!)}
               >
                 忘记密码？
@@ -490,14 +741,14 @@ export function LoginPage({
 
       {/* SSO 是另一条入口，不是本表单的一步：次级变体常驻表单下方（文案与
           shuhai-guanlan 现网一致）；start 的会话语义（PKCE 跳转等）归接入仓 */}
-      {sso?.available ? (
+      {!resetOpen && sso?.available ? (
         <Button type="button" variant="secondary" block onClick={() => sso.start()}>
           使用生态账号登录
         </Button>
       ) : null}
 
       {/* 注册入口同 SSO 逻辑：另一条路，不是表单一步；verify 中间态不渲染，不打断输码焦点 */}
-      {links?.register && !onVerifyScreen ? (
+      {!resetOpen && links?.register && !onVerifyScreen ? (
         <p className={styles.foot}>
           <span>
             还没有账号？

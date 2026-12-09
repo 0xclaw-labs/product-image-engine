@@ -6,6 +6,12 @@ export type AuthAdapter = {
   startEmailCode(email: string): Promise<void>;
   verifyEmailCode(email: string, code: string): Promise<AuthResult>;
   signIn(identifier: string, password: string): Promise<AuthResult>;
+  /** 原位重置密码：发送 purpose=password_reset 验证码（可选，缺省由内建客户端提供）。 */
+  startPasswordResetCode?(email: string): Promise<void>;
+  /** 原位重置密码：核验验证码并写入新密码（可选，缺省由内建客户端提供）。 */
+  confirmPasswordReset?(email: string, code: string, password: string): Promise<void>;
+  /** 输入框聚焦时后台静默预计算无感安全校验（Headless ALTCHA），正常提交 0ms 等待。 */
+  prefetchChallenge?(): void;
 };
 
 export type AccentConfig = { base: string; hover: string; weak: string; onAccent: string };
@@ -64,6 +70,8 @@ export type LoginPageProps = {
   messages?: LoginMessages;
   /** 页脚链接组（忘记密码/注册入口）；缺省全不渲染，行为与旧版一致。 */
   links?: LinksConfig;
+  /** 开启同页原位忘记/重置密码（零跳转，基于 /api/auth/email/code/start + /api/auth/password/reset/confirm）。缺省 false 保持既有行为。 */
+  inlinePasswordReset?: boolean;
   sso?: SsoConfig;
   onAuthenticated: (result: AuthResult) => void;
   navigate: (path: string) => void;

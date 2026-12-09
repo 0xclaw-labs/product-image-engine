@@ -557,10 +557,11 @@ test("identifierTransform：密码登录内建路径提交前变换标识（fetc
     assert.ok(form);
     await form.props.onSubmit({ preventDefault() {} });
     await flush();
-    assert.equal(calls.length, 1, "内建密码路径应恰好发一次请求");
-    assert.equal(calls[0].url, "/api/auth/password");
+    const postCalls = calls.filter((c) => c.init?.method === "POST");
+    assert.equal(postCalls.length, 1, "内建密码路径应恰好发一次 POST 请求");
+    assert.equal(postCalls[0].url, "/api/auth/password");
     assert.equal(
-      String(calls[0].init?.body),
+      String(postCalls[0].init?.body),
       JSON.stringify({ email: "op1@users.dhuman.modelxing.com", password: "pw" }),
       "fetch body 的 email 应为 identifierTransform 变换后的值",
     );
@@ -585,10 +586,11 @@ test("集成：auth 覆写口接真实内建客户端，经注入 fetch 发起�
   const t1 = harness.render("LoginPage", props);
   const form = elements(t1).find((el) => el.type === "form")!;
   await form.props.onSubmit({ preventDefault() {} });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "/api/auth/email/code/start");
-  assert.equal(calls[0].init?.method, "POST");
-  assert.equal(String(calls[0].init?.body), JSON.stringify({ email: "a@b.c" }));
+  const postCalls = calls.filter((c) => c.init?.method === "POST");
+  assert.equal(postCalls.length, 1);
+  assert.equal(postCalls[0].url, "/api/auth/email/code/start");
+  assert.equal(postCalls[0].init?.method, "POST");
+  assert.equal(String(postCalls[0].init?.body), JSON.stringify({ email: "a@b.c" }));
   const t2 = harness.render("LoginPage", props);
   assert.ok(elements(t2).some((el) => el.props?.inputMode === "numeric"), "发码成功进入 verify 态");
 });
@@ -716,4 +718,123 @@ test("输码屏副标随开放注册自动切换、支持 messages.otpSent/passw
   tNext = hNext.render("LoginPage", badNextProps);
   await elements(tNext).find((el) => el.type === "form")!.props.onSubmit({ preventDefault() {} });
   assert.deepEqual(navigated, ["/"]);
+});
+
+
+test("inlinePasswordReset=true：密码页忘记密码原位切入重置流并完成后返回密码态预填邮箱", async () => {
+  const sent: string[] = [];
+  const confirmed: { email: string; code: string; password: string }[] = [];
+  const harness = pageHarness({});
+  const props = {
+    ...baseProps,
+    modes: { otp: false, password: true },
+    inlinePasswordReset: true,
+    auth: {
+      startEmailCode: async () => {},
+      verifyEmailCode: async () => ({}),
+      signIn: async () => ({}),
+      startPasswordResetCode: async (email: string) => {
+        sent.push(email);
+      },
+      confirmPasswordReset: async (email: string, code: string, password: string) => {
+        confirmed.push({ email, code, password });
+      },
+    },
+  } as LoginPageProps;
+
+  const t0 = harness.render("LoginPage", props);
+  const forgot = elements(t0).find((el) => el.props?.children === "忘记密码？");
+  assert.ok(forgot, "inlinePasswordReset 开启后应显示忘记密码入口");
+  forgot?.props.onClick();
+
+  const t1 = harness.render("LoginPage", props);
+  assert.ok(JSON.stringify(t1).includes("重置密码"), "点击忘记密码原位展示重置密码视图");
+  const emailField = elements(t1).find((el) => el.props?.label === "账号邮箱");
+  emailField?.props.onChange("alice@modelxing.com");
+
+  const t2 = harness.render("LoginPage", props);
+  const sendBtn = elements(t2).find((el) => el.props?.children === "发送验证码");
+  await sendBtn?.props.onClick();
+  await flush();
+  assert.deepEqual(sent, ["alice@modelxing.com"]);
+
+  const t3 = harness.render("LoginPage", props);
+  elements(t3).find((el) => el.props?.label === "验证码")?.props.onChange("654 321");
+  const t3b = harness.render("LoginPage", props);
+  elements(t3b).find((el) => el.props?.label === "新密码（8–128 位）")?.props.onChange("StrongPass2026!");
+  const t3c = harness.render("LoginPage", props);
+  elements(t3c).find((el) => el.props?.label === "确认新密码")?.props.onChange("StrongPass2026!");
+
+  const t4 = harness.render("LoginPage", props);
+  const form = elements(t4).find((el) => el.type === "form");
+  await form?.props.onSubmit({ preventDefault: () => {} });
+  await flush();
+  assert.deepEqual(confirmed, [
+    { email: "alice@modelxing.com", code: "654321", password: "StrongPass2026!" },
+  ]);
+
+  const t5 = harness.render("LoginPage", props);
+  assert.ok(JSON.stringify(t5).includes("密码已重置，请使用新密码登录。"), "重置成功后返回密码态并提示");
+});
+
+test("请求进行中禁用模式切换且关闭重置表单时清空敏感字段", async () => {
+  let resolveSignIn!: (val: unknown) => void;
+  const signInPromise = new Promise((r) => {
+    resolveSignIn = r;
+  });
+  let authed = 0;
+  const harness = pageHarness({});
+  const props = {
+    ...baseProps,
+    inlinePasswordReset: true,
+    onAuthenticated: () => {
+      authed += 1;
+    },
+    auth: {
+      startEmailCode: async () => {},
+      verifyEmailCode: async () => ({}),
+      signIn: async () => signInPromise,
+    },
+  } as LoginPageProps;
+
+  // Switch to password tab, open reset, enter secrets, then close reset -> secrets must be cleared
+  let tree = harness.render("LoginPage", props);
+  const seg = elements(tree).find((el) => el.props?.ariaLabel === "登录方式");
+  seg?.props.onChange("password");
+  tree = harness.render("LoginPage", props);
+  elements(tree).find((el) => el.props?.children === "忘记密码？")?.props.onClick();
+  tree = harness.render("LoginPage", props);
+  elements(tree).find((el) => el.props?.label === "新密码（8–128 位）")?.props.onChange("SecretPass99!");
+  elements(tree).find((el) => el.props?.label === "确认新密码")?.props.onChange("SecretPass99!");
+  tree = harness.render("LoginPage", props);
+  elements(tree).find((el) => el.props?.children === "返回密码登录")?.props.onClick();
+  tree = harness.render("LoginPage", props);
+  elements(tree).find((el) => el.props?.children === "忘记密码？")?.props.onClick();
+  tree = harness.render("LoginPage", props);
+  const newPwAfterReopen = elements(tree).find((el) => el.props?.label === "新密码（8–128 位）");
+  assert.equal(newPwAfterReopen?.props.value, "", "关闭重置表单后再次打开应已清空新密码字段");
+  elements(tree).find((el) => el.props?.children === "返回密码登录")?.props.onClick();
+  tree = harness.render("LoginPage", props);
+
+  // Fill password login and start in-flight request
+  elements(tree).find((el) => el.props?.label === "用户名")?.props.onChange("alice@modelxing.com");
+  elements(tree).find((el) => el.props?.label === "密码")?.props.onChange("Pass123456!");
+  tree = harness.render("LoginPage", props);
+  const submitP = elements(tree).find((el) => el.type === "form")!.props.onSubmit({ preventDefault() {} });
+  tree = harness.render("LoginPage", props);
+
+  // Segmented tablist must be disabled while busy and attempting to switch must be ignored
+  const busySeg = elements(tree).find((el) => el.props?.ariaLabel === "登录方式");
+  assert.equal(busySeg?.props.disabled, true, "请求进行中分段切换应禁用");
+  busySeg?.props.onChange("otp");
+  tree = harness.render("LoginPage", props);
+  assert.equal(
+    elements(tree).find((el) => el.props?.ariaLabel === "登录方式")?.props.value,
+    "password",
+    "请求进行中不可切换到验证码模式",
+  );
+
+  resolveSignIn({ ok: true });
+  await submitP;
+  assert.equal(authed, 1);
 });

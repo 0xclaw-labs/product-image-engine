@@ -210,6 +210,18 @@
   text-align: center;
 }
 
+.notice {
+  margin: 0;
+  padding: var(--lpg-sp-2, 8px) var(--lpg-sp-3, 12px);
+  border-radius: var(--lpg-r-md, 10px);
+  background: var(--lpg-accent-weak, rgba(108, 235, 220, 0.12));
+  border: 1px solid color-mix(in srgb, var(--lpg-accent, #6cebdc) 35%, transparent);
+  color: var(--lpg-fg-primary, #eef2f6);
+  font-size: var(--lpg-fs-sm, 13px);
+  line-height: var(--lpg-lh-normal, 1.5);
+  overflow-wrap: anywhere;
+}
+
 /* —— split 页级覆盖（独立登录页的视觉基准，goboost-fd PR#406 定稿）—— */
 
 /* 独立页标题：首页 brandMark 同构——衬线细字重白字 + 双层柔影。

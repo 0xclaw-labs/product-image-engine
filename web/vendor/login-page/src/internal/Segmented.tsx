@@ -15,6 +15,7 @@ export type SegmentedProps = {
   onChange: (key: string) => void;
   /** 屏幕阅读器需要知道这组标签在切换什么。 */
   ariaLabel: string;
+  disabled?: boolean;
   className?: string;
 };
 
@@ -23,16 +24,18 @@ export type SegmentedProps = {
  * controlsPanel=false 语义：纯就地切换，无 TabPanel，因此不输出
  * aria-controls（指向不存在的 id 比不写更糟），也不再需要 tab id。
  */
-export function Segmented({ items, value, onChange, ariaLabel, className }: SegmentedProps) {
+export function Segmented({ items, value, onChange, ariaLabel, disabled, className }: SegmentedProps) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const move = (from: number, step: number) => {
+    if (disabled) return;
     const next = (from + step + items.length) % items.length;
     refs.current[next]?.focus();
     onChange(items[next].key);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (disabled) return;
     if (e.key === "ArrowRight") {
       e.preventDefault();
       move(index, 1);
@@ -66,8 +69,11 @@ export function Segmented({ items, value, onChange, ariaLabel, className }: Segm
             role="tab"
             aria-selected={active}
             tabIndex={active ? 0 : -1}
+            disabled={disabled}
             className={[styles.tab, active && styles.active].filter(Boolean).join(" ")}
-            onClick={() => onChange(item.key)}
+            onClick={() => {
+              if (!disabled) onChange(item.key);
+            }}
             onKeyDown={(e) => onKeyDown(e, index)}
           >
             <span>{item.label}</span>
