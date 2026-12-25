@@ -66,12 +66,28 @@ func (p Principal) Tenant() string {
 	return p.AccountID
 }
 
-// IdentityClient 调用 platform-identity 的内部端点。
+// IdentityHTTPError 表示 platform-identity 返回了非 2xx(4xx/契约拒绝)应答。
+// 仅承载状态码与机器错误码,绝不包含令牌或用户明文。
+type IdentityHTTPError struct {
+	Status int
+	Code   string
+}
+
+func (e *IdentityHTTPError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("identity: status %d (%s)", e.Status, e.Code)
+	}
+	return fmt.Sprintf("identity: status %d", e.Status)
+}
+
+// IdentityClient 调用 platform-identity 的内部与 SSO 端点。
 type IdentityClient struct {
-	BaseURL string // 例:http://127.0.0.1:18101
-	AppID   string // aud
-	Token   string // IDENTITY_APP_TOKENS 中本 app 专用 token
-	HTTP    *http.Client
+	BaseURL         string // 例:http://127.0.0.1:18101
+	AppID           string // aud
+	Token           string // IDENTITY_APP_TOKENS 中本 app 专用 token
+	AppHost         string // SSO 换码 Host(如 product-image.modelxing.com),由 identity 据此解析 audience
+	SSOReturnTarget string // 可选:SSO 换码默认 return_target(默认 ti-product-image-web)
+	HTTP            *http.Client
 }
 
 func (c *IdentityClient) httpClient() *http.Client {
@@ -135,6 +151,181 @@ func (c *IdentityClient) Logout(ctx context.Context, refreshToken, userID string
 	return c.postJSON(ctx, "/internal/v1/identity/revocations", map[string]string{
 		"refresh_token": refreshToken, "user_id": userID,
 	}, nil)
+}
+
+func (c *IdentityClient) ssoAppHost() string {
+	if h := strings.TrimSpace(strings.ToLower(c.AppHost)); h != "" {
+		return h
+	}
+	if c.AppID == "product-image" {
+		return "product-image.modelxing.com"
+	}
+	return ""
+}
+
+func (c *IdentityClient) defaultSSOReturnTarget() string {
+	if rt := strings.TrimSpace(c.SSOReturnTarget); rt != "" {
+		return rt
+	}
+	if c.AppID == "product-image" {
+		return "ti-product-image-web"
+	}
+	return ""
+}
+
+// ExchangeSSO 调 platform-identity POST /api/auth/sso/exchange 用一次性 code 换取
+// 本应用作用域的 TokenPair。audience 由 identity 通过 Host/X-Forwarded-Host 解析,
+// 请求体严格遵循 identity 的 ssoExchangeRequest(DisallowUnknownFields,不塞 app_id)。
+func (c *IdentityClient) ExchangeSSO(ctx context.Context, code, returnTarget, clientIP string) (TokenPair, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return TokenPair{}, &IdentityHTTPError{Status: http.StatusBadRequest, Code: "invalid_request"}
+	}
+	payload := map[string]string{"code": code}
+	rt := strings.TrimSpace(returnTarget)
+	if rt == "" {
+		rt = c.defaultSSOReturnTarget()
+	}
+	if rt != "" {
+		payload["return_target"] = rt
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return TokenPair{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(c.BaseURL, "/")+"/api/auth/sso/exchange", bytes.NewReader(raw))
+	if err != nil {
+		return TokenPair{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if appHost := c.ssoAppHost(); appHost != "" {
+		req.Host = appHost
+		req.Header.Set("X-Forwarded-Host", appHost)
+	}
+	if c.AppID != "" {
+		req.Header.Set("X-App-ID", c.AppID)
+	}
+	if c.Token != "" {
+		req.Header.Set(internalTokenHeader, c.Token)
+	}
+	if ip := sanitizeForwardedIP(clientIP); ip != "" {
+		req.Header.Set("X-Forwarded-For", ip)
+	}
+	res, err := c.httpClient().Do(req)
+	if err != nil {
+		return TokenPair{}, fmt.Errorf("%w: identity /api/auth/sso/exchange: %v", ErrUnavailable, err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode >= 500 {
+		return TokenPair{}, fmt.Errorf("%w: identity /api/auth/sso/exchange: status %d", ErrUnavailable, res.StatusCode)
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return TokenPair{}, &IdentityHTTPError{
+			Status: res.StatusCode,
+			Code:   parseIdentityErrorCode(b),
+		}
+	}
+	var body struct {
+		OK                *bool  `json:"ok"`
+		AccessTokenCamel  string `json:"accessToken"`
+		AccessTokenSnake  string `json:"access_token"`
+		RefreshTokenCamel string `json:"refreshToken"`
+		RefreshTokenSnake string `json:"refresh_token"`
+		TokenTypeCamel    string `json:"tokenType"`
+		TokenTypeSnake    string `json:"token_type"`
+		ExpiresInCamel    int64  `json:"expiresIn"`
+		ExpiresInSnake    int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(b, &body); err != nil {
+		return TokenPair{}, &IdentityHTTPError{Status: http.StatusBadGateway, Code: "invalid_upstream_response"}
+	}
+	if body.OK != nil && !*body.OK {
+		return TokenPair{}, &IdentityHTTPError{Status: http.StatusBadGateway, Code: "upstream_rejected"}
+	}
+	cookies := res.Cookies()
+	access := firstNonEmpty(body.AccessTokenCamel, body.AccessTokenSnake, lastLiveCookie(cookies, appAccessCookieName(c.AppID)))
+	refresh := firstNonEmpty(body.RefreshTokenCamel, body.RefreshTokenSnake, lastLiveCookie(cookies, appRefreshCookieName(c.AppID)))
+	if access == "" || refresh == "" {
+		return TokenPair{}, &IdentityHTTPError{Status: http.StatusBadGateway, Code: "incomplete_token_pair"}
+	}
+	expiresIn := body.ExpiresInCamel
+	if expiresIn <= 0 {
+		expiresIn = body.ExpiresInSnake
+	}
+	tokenType := firstNonEmpty(body.TokenTypeSnake, body.TokenTypeCamel, "Bearer")
+	return TokenPair{
+		AccessToken:  access,
+		RefreshToken: refresh,
+		TokenType:    tokenType,
+		ExpiresIn:    expiresIn,
+	}, nil
+}
+
+func appAccessCookieName(appID string) string {
+	if appID == "" || appID == "nextmodel-web" {
+		return "nextmodel_access"
+	}
+	return appID + "_access"
+}
+
+func appRefreshCookieName(appID string) string {
+	if appID == "" || appID == "nextmodel-web" {
+		return "nextmodel_refresh"
+	}
+	return appID + "_refresh"
+}
+
+// lastLiveCookie 从 Set-Cookie 列表取指定名称的最后一条有效非空值,
+// 跳过 identity 先行下发的 host-only 清理头(Max-Age=0 → MaxAge=-1 / Value="")。
+func lastLiveCookie(cookies []*http.Cookie, name string) string {
+	val := ""
+	for _, ck := range cookies {
+		if ck.Name != name || ck.Value == "" || ck.MaxAge < 0 {
+			continue
+		}
+		val = ck.Value
+	}
+	return val
+}
+
+func parseIdentityErrorCode(b []byte) string {
+	var flat struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(b, &flat); err != nil || len(flat.Error) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(flat.Error, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var nested struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(flat.Error, &nested); err == nil {
+		return strings.TrimSpace(nested.Code)
+	}
+	return ""
+}
+
+func sanitizeForwardedIP(raw string) string {
+	ip := strings.TrimSpace(strings.Split(raw, ",")[0])
+	if ip == "" || len(ip) > 128 || strings.ContainsAny(ip, "\r\n") {
+		return ""
+	}
+	return ip
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // ---- JWT / JWKS(EdDSA / OKP Ed25519) ---------------------------------

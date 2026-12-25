@@ -102,6 +102,116 @@ func TestIdentityClientLoginRefreshLogout(t *testing.T) {
 	}
 }
 
+func TestIdentityClientExchangeSSOWireAndCookies(t *testing.T) {
+	var gotHost, gotXFH, gotXFF, gotOrigin string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/auth/sso/exchange" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		gotHost = r.Host
+		gotXFH = r.Header.Get("X-Forwarded-Host")
+		gotXFF = r.Header.Get("X-Forwarded-For")
+		gotOrigin = r.Header.Get("Origin")
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		var req struct {
+			Code         string `json:"code"`
+			ReturnTarget string `json:"return_target"`
+			Target       string `json:"target"`
+		}
+		if err := dec.Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_json"}`))
+			return
+		}
+		gotBody = map[string]any{"code": req.Code, "return_target": req.ReturnTarget}
+		// 复现 platform-identity 真实响应:先发 host-only 清理头(Max-Age=0),再发有效 domain cookie。
+		w.Header().Add("Set-Cookie", "product-image_access=; Path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0")
+		w.Header().Add("Set-Cookie", "product-image_refresh=; Path=/api/auth; expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0")
+		w.Header().Add("Set-Cookie", "product-image_session=sess-1; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax; Domain=.modelxing.com")
+		w.Header().Add("Set-Cookie", "product-image_access=acc-sso-1; Path=/; Max-Age=1800; HttpOnly; SameSite=Lax; Domain=.modelxing.com")
+		w.Header().Add("Set-Cookie", "product-image_refresh=ref-sso-1; Path=/api/auth; Max-Age=2592000; HttpOnly; SameSite=Lax; Domain=.modelxing.com")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"accessToken": "acc-sso-1",
+			"expiresIn":   1800,
+		})
+	}))
+	defer srv.Close()
+
+	c := &IdentityClient{BaseURL: srv.URL, AppID: "product-image", Token: "tok"}
+	pair, err := c.ExchangeSSO(context.Background(), "sso-code-123", "", "203.0.113.9, 10.0.0.1")
+	if err != nil {
+		t.Fatalf("ExchangeSSO failed: %v", err)
+	}
+	if pair.AccessToken != "acc-sso-1" || pair.RefreshToken != "ref-sso-1" || pair.TokenType != "Bearer" || pair.ExpiresIn != 1800 {
+		t.Fatalf("unexpected pair: %+v", pair)
+	}
+	if gotHost != "product-image.modelxing.com" || gotXFH != "product-image.modelxing.com" {
+		t.Fatalf("audience host mismatch: host=%q xfh=%q", gotHost, gotXFH)
+	}
+	if gotXFF != "203.0.113.9" {
+		t.Fatalf("XFF mismatch: %q", gotXFF)
+	}
+	if gotOrigin != "" {
+		t.Fatalf("Origin should stay unset on loopback exchange, got %q", gotOrigin)
+	}
+	if gotBody["code"] != "sso-code-123" || gotBody["return_target"] != "ti-product-image-web" {
+		t.Fatalf("unexpected request body: %v", gotBody)
+	}
+}
+
+func TestIdentityClientExchangeSSOErrorMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		wantUnavail bool
+		wantStatus  int
+		wantCode    string
+	}{
+		{"invalid_code", 401, `{"error":"sso_code_invalid"}`, false, 401, "sso_code_invalid"},
+		{"replayed", 401, `{"error":"sso_code_replayed"}`, false, 401, "sso_code_replayed"},
+		{"membership_required", 403, `{"error":"membership_required"}`, false, 403, "membership_required"},
+		{"rate_limited", 429, `{"error":"rate_limited","retryAt":"2026-12-25T05:00:00Z"}`, false, 429, "rate_limited"},
+		{"server_503", 503, `{"error":"identity_unavailable"}`, true, 0, ""},
+		{"incomplete_pair", 200, `{"ok":true,"accessToken":"only-access"}`, false, 502, "incomplete_token_pair"},
+		{"ok_false", 200, `{"ok":false,"accessToken":"a","refreshToken":"r"}`, false, 502, "upstream_rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			c := &IdentityClient{BaseURL: srv.URL, AppID: "product-image", Token: "tok"}
+			_, err := c.ExchangeSSO(context.Background(), "code-1", "", "")
+			if err == nil {
+				t.Fatalf("expected error")
+			}
+			if tc.wantUnavail {
+				if !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("want ErrUnavailable, got %v", err)
+				}
+				return
+			}
+			var httpErr *IdentityHTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("want IdentityHTTPError, got %T: %v", err, err)
+			}
+			if httpErr.Status != tc.wantStatus || httpErr.Code != tc.wantCode {
+				t.Fatalf("got status=%d code=%q, want %d %q", httpErr.Status, httpErr.Code, tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
+	dead := &IdentityClient{BaseURL: "http://127.0.0.1:1", AppID: "product-image", Token: "tok"}
+	if _, err := dead.ExchangeSSO(context.Background(), "code-1", "", ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unreachable must map to ErrUnavailable, got %v", err)
+	}
+}
+
 func TestVerifierHappyAndFailures(t *testing.T) {
 	priv, kid := makeSigningKey(t, "k1")
 	srv := newStubIdentity(t, priv, kid)

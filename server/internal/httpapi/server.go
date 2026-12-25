@@ -92,6 +92,7 @@ func (s *Server) Router() http.Handler {
 
 	// 认证入口:只需服务间凭据(用户尚未登录)。
 	mux.Handle("POST /api/v1/auth/login", s.guard(false, s.handleLogin))
+	mux.Handle("POST /api/v1/auth/sso/exchange", s.guard(false, s.handleSSOExchange))
 	mux.Handle("POST /api/v1/auth/refresh", s.guard(false, s.handleRefresh))
 	// 其余一律需要已验证平台身份。
 	mux.Handle("POST /api/v1/auth/logout", s.guard(true, s.handleLogout))
