@@ -23,6 +23,7 @@ export interface ServerCallInit {
   method?: string;
   body?: unknown;
   accessToken?: string;
+  clientIP?: string;
 }
 
 // serverHeaders 调 Go server 的公共头(内部凭据 + 可选用户访问令牌)。
@@ -44,6 +45,9 @@ export async function callServer(
     "Content-Type": "application/json",
     ...serverHeaders(init.accessToken),
   };
+  if (init.clientIP) {
+    headers["X-Forwarded-For"] = init.clientIP;
+  }
   let res: Response;
   try {
     res = await fetch(SERVER_BASE + path, {
@@ -113,8 +117,21 @@ export function setAuthCookies(
 }
 
 export function clearAuthCookies(res: NextResponse) {
-  res.cookies.set(ACCESS_COOKIE, "", { httpOnly: true, path: "/", maxAge: 0 });
-  res.cookies.set(REFRESH_COOKIE, "", { httpOnly: true, path: "/", maxAge: 0 });
+  const secure = process.env.PRODUCT_COOKIE_SECURE === "1";
+  res.cookies.set(ACCESS_COOKIE, "", {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    secure,
+    maxAge: 0,
+  });
+  res.cookies.set(REFRESH_COOKIE, "", {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    secure,
+    maxAge: 0,
+  });
 }
 
 // accessTokenOf 从请求 Cookie 取访问令牌。

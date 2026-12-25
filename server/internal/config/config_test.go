@@ -10,6 +10,7 @@ func setEnvs(t *testing.T, kv map[string]string) {
 	for _, k := range []string{
 		"PRODUCT_SERVER_ADDR", "PRODUCT_DB_PATH", "PRODUCT_INTERNAL_TOKEN", "PRODUCT_ORDER_INTERNAL_TOKEN",
 		"PLATFORM_IDENTITY_BASE_URL", "PLATFORM_IDENTITY_APP_ID", "PLATFORM_IDENTITY_TOKEN", "PLATFORM_IDENTITY_ISSUER",
+		"PLATFORM_IDENTITY_APP_HOST", "PLATFORM_IDENTITY_SSO_RETURN_TARGET",
 		"PLATFORM_UPLOAD_BASE_URL", "PLATFORM_UPLOAD_TOKEN",
 		"PLATFORM_TASK_BASE_URL", "PLATFORM_TASK_TOKEN",
 		"PLATFORM_BILLING_BASE_URL", "PLATFORM_BILLING_TOKEN",
@@ -53,6 +54,12 @@ func TestDefaultsAreSafe(t *testing.T) {
 	}
 	if c.DBPath != "./data/product-image.db" {
 		t.Fatalf("DBPath 默认错误: %q", c.DBPath)
+	}
+	if c.IdentityAppHost != "product-image.modelxing.com" {
+		t.Fatalf("IdentityAppHost 默认应为 product-image.modelxing.com, got %q", c.IdentityAppHost)
+	}
+	if c.IdentitySSOReturnTarget != "ti-product-image-web" {
+		t.Fatalf("IdentitySSOReturnTarget 默认应为 ti-product-image-web, got %q", c.IdentitySSOReturnTarget)
 	}
 	if c.BillingEnabled || c.GenerationEnabled || c.SizeAdaptEnabled ||
 		c.PhotoUploadEnabled || c.TemplatesEnabled || c.SubjectFidelityEnabled ||

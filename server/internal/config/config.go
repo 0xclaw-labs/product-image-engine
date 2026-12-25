@@ -27,10 +27,12 @@ type Config struct {
 	InternalToken string // PRODUCT_INTERNAL_TOKEN:web BFF → Go server 内部凭据
 
 	// platform-identity(必需:登录/会话/JWKS)
-	IdentityBaseURL string // PLATFORM_IDENTITY_BASE_URL
-	IdentityAppID   string // PLATFORM_IDENTITY_APP_ID
-	IdentityToken   string // PLATFORM_IDENTITY_TOKEN(IDENTITY_APP_TOKENS 里本 app 专用)
-	IdentityIssuer  string // PLATFORM_IDENTITY_ISSUER(可选,配置后才校验 iss)
+	IdentityBaseURL         string // PLATFORM_IDENTITY_BASE_URL
+	IdentityAppID           string // PLATFORM_IDENTITY_APP_ID
+	IdentityToken           string // PLATFORM_IDENTITY_TOKEN(IDENTITY_APP_TOKENS 里本 app 专用)
+	IdentityIssuer          string // PLATFORM_IDENTITY_ISSUER(可选,配置后才校验 iss)
+	IdentityAppHost         string // PLATFORM_IDENTITY_APP_HOST(可选,默认 product-image.modelxing.com,SSO 换码 Host 绑定)
+	IdentitySSOReturnTarget string // PLATFORM_IDENTITY_SSO_RETURN_TARGET(可选,默认 ti-product-image-web)
 
 	// platform-upload / platform-task / platform-billing(I0 为 client+配置+fail-closed)
 	UploadBaseURL  string // PLATFORM_UPLOAD_BASE_URL
@@ -153,10 +155,12 @@ func Load() Config {
 		DBPath:                 getEnv("PRODUCT_DB_PATH", "./data/product-image.db"),
 		InternalToken:          os.Getenv("PRODUCT_INTERNAL_TOKEN"),
 
-		IdentityBaseURL: os.Getenv("PLATFORM_IDENTITY_BASE_URL"),
-		IdentityAppID:   os.Getenv("PLATFORM_IDENTITY_APP_ID"),
-		IdentityToken:   os.Getenv("PLATFORM_IDENTITY_TOKEN"),
-		IdentityIssuer:  os.Getenv("PLATFORM_IDENTITY_ISSUER"),
+		IdentityBaseURL:         os.Getenv("PLATFORM_IDENTITY_BASE_URL"),
+		IdentityAppID:           os.Getenv("PLATFORM_IDENTITY_APP_ID"),
+		IdentityToken:           os.Getenv("PLATFORM_IDENTITY_TOKEN"),
+		IdentityIssuer:          os.Getenv("PLATFORM_IDENTITY_ISSUER"),
+		IdentityAppHost:         getEnv("PLATFORM_IDENTITY_APP_HOST", "product-image.modelxing.com"),
+		IdentitySSOReturnTarget: getEnv("PLATFORM_IDENTITY_SSO_RETURN_TARGET", "ti-product-image-web"),
 
 		UploadBaseURL:  os.Getenv("PLATFORM_UPLOAD_BASE_URL"),
 		UploadToken:    os.Getenv("PLATFORM_UPLOAD_TOKEN"),

@@ -54,6 +54,119 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleSSOExchange 用统一门户签发的一次性 SSO code 换取本产品会话令牌,
+// 经本地 JWKS 校验 aud/签名后返回与 handleLogin 同形的 authPairResponse。
+func (s *Server) handleSSOExchange(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code         string `json:"code"`
+		ReturnTarget string `json:"return_target"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "请求体必须是 JSON")
+		return
+	}
+	req.Code = strings.TrimSpace(req.Code)
+	if !validOpaqueSSOCode(req.Code) {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "缺少有效的单点登录凭证(code)")
+		return
+	}
+	clientIP := requestClientIP(r)
+	pair, err := s.Ident.ExchangeSSO(r.Context(), req.Code, strings.TrimSpace(req.ReturnTarget), clientIP)
+	if err != nil {
+		s.writeSSOExchangeError(w, err)
+		return
+	}
+	p, verr := s.Verify.Verify(r.Context(), pair.AccessToken)
+	if verr != nil {
+		s.writeAuthError(w, verr)
+		return
+	}
+	writeJSON(w, http.StatusOK, authPairResponse{
+		AccessToken: pair.AccessToken, RefreshToken: pair.RefreshToken,
+		TokenType: pair.TokenType, ExpiresIn: pair.ExpiresIn, Principal: p,
+	})
+}
+
+func (s *Server) writeSSOExchangeError(w http.ResponseWriter, err error) {
+	if isUnavailable(err) {
+		s.mapPlatformErr(w, "平台身份", err)
+		return
+	}
+	var idErr *platform.IdentityHTTPError
+	if !errors.As(err, &idErr) {
+		writeErr(w, http.StatusBadGateway, "upstream_rejected", "平台身份服务拒绝了单点登录换码请求")
+		return
+	}
+	switch idErr.Status {
+	case http.StatusTooManyRequests:
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "单点登录尝试过于频繁，请稍后重试")
+	case http.StatusForbidden:
+		switch idErr.Code {
+		case "membership_required":
+			writeErr(w, http.StatusForbidden, "membership_required", "当前账号尚未开通产品图工作台使用权限")
+		case "user_disabled":
+			writeErr(w, http.StatusForbidden, "user_disabled", "当前账号已被停用，请联系管理员")
+		default:
+			code := idErr.Code
+			if code == "" {
+				code = "forbidden"
+			}
+			writeErr(w, http.StatusForbidden, code, "单点登录被拒绝，当前账号无访问权限")
+		}
+	case http.StatusUnauthorized:
+		switch idErr.Code {
+		case "sso_code_replayed":
+			writeErr(w, http.StatusUnauthorized, "sso_code_replayed", "单点登录凭证已被使用，请从门户重新进入")
+		case "sso_audience_mismatch":
+			writeErr(w, http.StatusUnauthorized, "sso_audience_mismatch", "单点登录凭证与当前应用不匹配，请从门户重新进入")
+		case "sso_return_target_mismatch":
+			writeErr(w, http.StatusUnauthorized, "sso_return_target_mismatch", "单点登录回跳目标不匹配，请从门户重新进入")
+		default:
+			code := idErr.Code
+			if code == "" {
+				code = "sso_code_invalid"
+			}
+			writeErr(w, http.StatusUnauthorized, code, "单点登录凭证无效或已过期，请从门户重新进入")
+		}
+	case http.StatusBadRequest:
+		code := idErr.Code
+		if code == "" {
+			code = "invalid_request"
+		}
+		writeErr(w, http.StatusBadRequest, code, "单点登录请求参数无效")
+	default:
+		code := idErr.Code
+		if code == "" {
+			code = "upstream_rejected"
+		}
+		writeErr(w, http.StatusBadGateway, code, "平台身份服务拒绝了单点登录换码请求")
+	}
+}
+
+func validOpaqueSSOCode(code string) bool {
+	if len(code) == 0 || len(code) > 512 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '~' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func requestClientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
+			return first
+		}
+	}
+	return strings.TrimSpace(r.Header.Get("X-Real-Ip"))
+}
+
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RefreshToken string `json:"refresh_token"`
