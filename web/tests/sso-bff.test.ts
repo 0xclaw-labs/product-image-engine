@@ -47,6 +47,11 @@ describe("SSO 站内安全路径与 code 校验", () => {
       "javascript:alert(1)",
       "/%2f%2fevil.example",
       "/%5cevil.example",
+      "/a/..//evil.example",
+      "/%2e%2e//evil.example",
+      "/.///evil.example",
+      "/%09//evil.example",
+      "/%0d%0aSet-Cookie:x=1",
       "/start\r\nSet-Cookie: x=1",
       "/api",
       "/api/auth/logout",
@@ -62,6 +67,8 @@ describe("SSO 站内安全路径与 code 校验", () => {
     expect(pickSafeNextPath(new URLSearchParams("next=/projects&return_to=/start"))).toBe("/projects");
     expect(pickSafeNextPath(new URLSearchParams("return_to=/start?project=p1"))).toBe("/start?project=p1");
     expect(pickSafeNextPath(new URLSearchParams("next=https://evil.example&return_to=/projects"))).toBe("/");
+    expect(pickSafeNextPath(new URLSearchParams("next=/projects&next=https://evil.example"))).toBe("/");
+    expect(pickSafeNextPath(new URLSearchParams("return_to=/start&return_to=https://evil.example"))).toBe("/");
     expect(pickSafeNextPath(new URLSearchParams(""))).toBe("/");
   });
 
@@ -221,6 +228,10 @@ describe("GET /api/auth/sso/landing", () => {
 
     const r3 = await landingGET(makeReq("/api/auth/sso/landing?code=bad%20code"));
     expect(r3.status).toBe(400);
+
+    // HPP 重复 code 参数 → 400
+    const r4 = await landingGET(makeReq("/api/auth/sso/landing?code=a&code=b"));
+    expect(r4.status).toBe(400);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

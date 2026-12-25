@@ -25,7 +25,8 @@ export function safeIdentityReturnTarget(raw: unknown): string | undefined {
 /**
  * 严格校验站内相对跳转路径,防开放重定向与 /api 自环:
  * - 只接受单 `/` 开头的站内路径;
- * - 拒绝外域、协议相对 `//`、反斜杠 `\`、控制字符、百分号编码斜杠(`%2f`/`%5c`)、`/api` 前缀;
+ * - 拒绝外域、协议相对 `//`、反斜杠 `\`、控制字符及百分号编码控制字符(`%00`–`%1f`/`%7f`)、
+ *   百分号编码斜杠(`%2f`/`%5c`)、规范化后连续斜杠(`//`)与 `/api` 前缀;
  * - 非法或缺省统一回落到 fallback(默认 `/`)。
  */
 export function safeNextPath(
@@ -36,13 +37,14 @@ export function safeNextPath(
   const value = raw.trim();
   if (value === "" || value.length > MAX_NEXT_LENGTH) return fallback;
   if (/[\u0000-\u001f\u007f]/.test(value)) return fallback;
+  if (/%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(value)) return fallback;
   if (value.includes("\\")) return fallback;
   if (!value.startsWith("/") || value.startsWith("//")) return fallback;
   if (/(?:^|\/)(?:%2f|%5c)/i.test(value)) return fallback;
   try {
     const parsed = new URL(value, DUMMY_ORIGIN);
     if (parsed.origin !== DUMMY_ORIGIN) return fallback;
-    if (!parsed.pathname.startsWith("/") || parsed.pathname.startsWith("//")) {
+    if (!parsed.pathname.startsWith("/") || parsed.pathname.includes("//")) {
       return fallback;
     }
     if (/(?:^|\/)(?:%2f|%5c)/i.test(parsed.pathname)) return fallback;
@@ -55,16 +57,20 @@ export function safeNextPath(
   }
 }
 
-/** 按 `next` 优先、`return_to` 次之提取并校验站内安全落点。 */
+/** 按 `next` 优先、`return_to` 次之提取并校验站内安全落点(重名 HPP 参数统一回落 fallback)。 */
 export function pickSafeNextPath(
   searchParams: URLSearchParams,
   fallback = "/",
 ): string {
-  const rawNext = searchParams.get("next");
+  const nextAll = searchParams.getAll("next");
+  if (nextAll.length > 1) return fallback;
+  const rawNext = nextAll[0] ?? null;
   if (rawNext !== null && rawNext.trim() !== "") {
     return safeNextPath(rawNext, fallback);
   }
-  const rawReturnTo = searchParams.get("return_to");
+  const returnAll = searchParams.getAll("return_to");
+  if (returnAll.length > 1) return fallback;
+  const rawReturnTo = returnAll[0] ?? null;
   if (rawReturnTo !== null && rawReturnTo.trim() !== "") {
     return safeNextPath(rawReturnTo, fallback);
   }

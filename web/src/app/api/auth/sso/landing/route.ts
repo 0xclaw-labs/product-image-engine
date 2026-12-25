@@ -22,7 +22,8 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest): Promise<NextResponse> {
   try {
     const params = req.nextUrl.searchParams;
-    const code = opaqueSsoCode(params.get("code"));
+    const codes = params.getAll("code");
+    const code = codes.length === 1 ? opaqueSsoCode(codes[0]) : null;
     if (!code) {
       throw new UpstreamError(
         400,
